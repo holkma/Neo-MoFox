@@ -1246,6 +1246,7 @@ class Bot:
             await step("ON_STOP", self._publish_stop_event)
             await step("HTTP", self._stop_http_server)
             await step("聊天流", self._stop_stream_loops)
+            await step("消息分发", self._stop_message_dispatch)
 
             # 步骤 3：逐个逆序卸载插件，每个插件拥有独立的超时与错误记录。
             if self.plugin_manager is not None:
@@ -1322,6 +1323,14 @@ class Bot:
         """在插件和数据库释放前停止聊天流；关闭时不懒创建管理器。"""
         if self._stream_loop_manager is not None:
             await self._stream_loop_manager.stop()
+
+    async def _stop_message_dispatch(self) -> None:
+        """停止消息分发 worker，避免插件卸载后仍有消息进入。"""
+        from src.core.transport.distribution.distributor import (
+            shutdown_dispatch_workers,
+        )
+
+        await shutdown_dispatch_workers()
 
     async def _stop_log_cleanup(self) -> None:
         """在调度器仍可操作时移除日志清理任务。"""

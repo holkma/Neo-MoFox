@@ -167,6 +167,32 @@ class CoreConfig(ConfigBase):
             input_type="number",
             hint="防止高频消息导致无响应",
         )
+        stream_idle_timeout: float = Field(
+            default=900.0,
+            description=(
+                "聊天流空闲超时时间（秒）。当流没有未读消息、没有等待状态且没有活跃 "
+                "Chatter 会话时，连续空闲超过该时间后停止该流的 Tick 驱动器。"
+                "新消息到达时会自动重新启动。设为 0 可禁用。"
+            ),
+            label="流空闲超时",
+            tag="performance",
+            input_type="number",
+            step=30.0,
+            ge=0,
+            hint="空闲流停止 Tick 任务以节省资源",
+        )
+        stream_cache_max: int = Field(
+            default=256,
+            description=(
+                "内存中保留的聊天流实例上限。超过上限时优先淘汰未运行、无未读消息的"
+                "最旧流实例（数据仍在数据库中，下次访问会重新加载）。"
+            ),
+            label="流缓存上限",
+            tag="performance",
+            input_type="number",
+            ge=0,
+            hint="0 表示不限制",
+        )
 
         # ========== 日志自动清理配置 ==========
         log_cleanup_enabled: bool = Field(

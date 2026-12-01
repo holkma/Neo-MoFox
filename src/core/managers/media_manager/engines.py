@@ -77,7 +77,11 @@ class VLMEngine:
             mime_type = extract_image_mime_type(base64_data)
 
             if mime_type == "image/gif":
-                frames_b64 = extract_gif_key_frames(clean_base64)
+                # Pillow 解码属于 CPU 密集操作，放到线程中避免阻塞事件循环。
+                frames_b64 = await asyncio.to_thread(
+                    extract_gif_key_frames,
+                    clean_base64,
+                )
                 if frames_b64:
                     image_value = f"data:image/png;base64,{frames_b64}"
                     gif_note = (

@@ -9,7 +9,8 @@
 
 替代 MessageRetentionManager，提供更完整的流管理功能。
 
-每个 stream_id 对应一个全局唯一的 ChatStream 实例，一旦创建即永久存在。
+每个 stream_id 对应一个全局唯一的 ChatStream 实例；空闲实例可按配置淘汰，
+淘汰后数据仍保留在数据库中，下次访问时重新加载。
 """
 
 import asyncio
@@ -197,7 +198,6 @@ class StreamManager:
     Attributes:
         _streams: 全局流实例字典 (stream_id -> ChatStream)
         _stream_locks: 每个流的锁字典（用于并发控制）
-        _cleanup_task_ids: 定期清理任务ID列表
 
     Examples:
         >>> sm = get_stream_manager()
@@ -225,9 +225,6 @@ class StreamManager:
         # 每个流的锁（用于并发控制）
         self._stream_locks: dict[str, asyncio.Lock] = {}
         self._global_lock: asyncio.Lock = asyncio.Lock()
-
-        # 清理任务ID
-        self._cleanup_task_ids: list[str] = []
 
         logger.info("StreamManager 初始化完成")
 
@@ -370,6 +367,7 @@ class StreamManager:
 
             # 存储到全局单例字典
             self._streams[stream_id] = chat_stream
+            self._prune_stream_cache_if_needed()
 
             return chat_stream
 
@@ -767,6 +765,88 @@ class StreamManager:
         return [
             await self._db_message_to_runtime(msg) for msg in reversed(messages_records) # type: ignore
         ]
+
+    def prune_idle_streams(
+        self,
+        max_streams: int,
+        idle_seconds: float = 0.0,
+    ) -> int:
+        """淘汰超出上限的空闲流实例，释放内存与相关运行时状态。
+
+        只淘汰满足以下全部条件的流：
+
+        - 没有正在运行的 Tick 驱动器任务；
+        - 没有正在占用的流锁；
+        - 没有未读消息；
+        - 没有正在处理中的 Chatter；
+        - 最后活跃时间距现在超过 ``idle_seconds``（传 0 表示不限制）。
+
+        被淘汰的流数据仍保留在数据库中，下次收到消息时会重新加载。
+
+        Args:
+            max_streams: 允许保留的最大流实例数；小于等于 0 表示不限制。
+            idle_seconds: 允许淘汰的最小空闲时长（秒）。
+
+        Returns:
+            int: 实际淘汰的流数量。
+        """
+        if max_streams <= 0 or len(self._streams) <= max_streams:
+            return 0
+
+        now = time.time()
+        candidates: list[tuple[float, str]] = []
+        for stream_id, chat_stream in list(self._streams.items()):
+            context = chat_stream.context
+            if context.stream_loop_task and not context.stream_loop_task.done():
+                continue
+            stream_lock = self._stream_locks.get(stream_id)
+            if stream_lock is not None and stream_lock.locked():
+                continue
+            if context.is_chatter_processing or context.unread_messages:
+                continue
+            if idle_seconds > 0 and now - chat_stream.last_active_time < idle_seconds:
+                continue
+            candidates.append((chat_stream.last_active_time, stream_id))
+
+        overflow = len(self._streams) - max_streams
+        removed = 0
+        for _, stream_id in sorted(candidates)[:overflow]:
+            self.clear_cache(stream_id)
+            try:
+                from src.core.transport.distribution.stream_loop_manager import (
+                    get_stream_loop_manager,
+                )
+
+                get_stream_loop_manager().forget_stream(stream_id)
+            except Exception as exc:
+                logger.debug(
+                    f"清理流运行时状态失败: stream={stream_id[:8]}, error={exc}"
+                )
+            removed += 1
+
+        if removed:
+            logger.info(
+                f"流缓存淘汰完成: removed={removed}, "
+                f"remaining={len(self._streams)}, max={max_streams}"
+            )
+        return removed
+
+    def _prune_stream_cache_if_needed(self) -> None:
+        """按配置在流数量超限时执行一次空闲淘汰。"""
+        try:
+            bot_cfg = get_core_config().bot
+        except RuntimeError:
+            return
+
+        if bot_cfg.stream_cache_max <= 0:
+            return
+        if len(self._streams) <= bot_cfg.stream_cache_max:
+            return
+
+        self.prune_idle_streams(
+            max_streams=bot_cfg.stream_cache_max,
+            idle_seconds=bot_cfg.stream_idle_timeout,
+        )
 
     def clear_cache(self, stream_id: str | None = None) -> None:
         """清理流实例。

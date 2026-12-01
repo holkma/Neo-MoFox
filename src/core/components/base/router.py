@@ -77,12 +77,14 @@ class BaseRouter(BaseComponent):
             description=self.description,
         )
 
-        # 配置 CORS
+        # 配置 CORS。浏览器规范不允许通配源与 credentials 同时启用，
+        # 因此使用 "*" 时关闭 credentials，避免配置看似生效但实际被拒绝。
         if self.cors_origins is not None:
+            allow_all_origins = "*" in self.cors_origins
             self.app.add_middleware(
                 CORSMiddleware,
                 allow_origins=self.cors_origins,
-                allow_credentials=True,
+                allow_credentials=not allow_all_origins,
                 allow_methods=["*"],
                 allow_headers=["*"],
             )

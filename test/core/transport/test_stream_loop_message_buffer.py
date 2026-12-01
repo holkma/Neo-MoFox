@@ -7,15 +7,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from src.core.transport.distribution.distributor import _on_message_received
-from src.core.transport.distribution.stream_loop_manager import StreamLoopManager
 from src.core.models.message import Message
 from src.core.models.stream import StreamContext
+from src.core.transport.distribution.distributor import (
+    _on_message_received,
+    shutdown_dispatch_workers,
+)
+from src.core.transport.distribution.stream_loop_manager import StreamLoopManager
 
 
 def _fake_core_config(*, window: float, max_skip: int) -> SimpleNamespace:
@@ -106,9 +110,15 @@ async def test_distributor_does_not_reset_message_buffer_skip_count(monkeypatch:
         group_name="G",
     )
 
-    # 执行分发
+    # 执行分发（分发 worker 异步执行，等待其完成）
     await _on_message_received("ON_MESSAGE_RECEIVED", {"message": message})
+    for _ in range(100):
+        if isinstance(context.last_message_time, float):
+            break
+        await asyncio.sleep(0.01)
 
     # 验证：skip_count 未被清零，但时间戳被更新
     assert context.message_buffer_skip_count == 2
     assert isinstance(context.last_message_time, float)
+
+    await shutdown_dispatch_workers()
