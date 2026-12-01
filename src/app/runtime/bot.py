@@ -648,12 +648,18 @@ class Bot:
             self.http_server = get_http_server(host=host, port=port)
             await self.http_server.start()
 
-            # 挂载 LLM 请求体检视器（调试用 WebUI）
-            try:
-                from src.kernel.llm.request_inspector import get_inspector
-                get_inspector().mount(self.http_server.app)
-            except Exception:
-                pass
+            # 挂载 LLM 请求检视器（调试用 WebUI，默认关闭）
+            if self.config.http_router.enable_request_inspector:
+                try:
+                    from src.kernel.llm.request_inspector import get_inspector
+
+                    get_inspector().mount(self.http_server.app)
+                    self.logger.warning(
+                        "LLM 请求检视器已启用（/_inspector），"
+                        "该页面会暴露完整提示词与用户内容，请勿对公网开放"
+                    )
+                except Exception as exc:
+                    self.logger.warning(f"挂载 LLM 请求检视器失败: {exc}")
 
             self.ui.update_phase_status("HTTP服务器", "已启动")
 
@@ -1133,6 +1139,17 @@ class Bot:
             except Exception as e:
                 if self.logger:
                     self.logger.warning(f"触发 ON_STOP 事件失败: {e}")
+
+            # 2.5 停止消息分发 worker，避免插件卸载后仍有消息进入
+            try:
+                from src.core.transport.distribution.distributor import (
+                    shutdown_dispatch_workers,
+                )
+
+                await shutdown_dispatch_workers()
+            except Exception as e:
+                if self.logger:
+                    self.logger.warning(f"停止消息分发 worker 失败: {e}")
 
             # 3. 卸载插件
             await self._unload_all_plugins()

@@ -1052,9 +1052,13 @@ class MediaManager:
             clean_base64 = self._extract_clean_base64(base64_data)
             mime_type = self._extract_image_mime_type(base64_data)
 
-            # GIF 特殊处理：提取关键帧横向拼接为单张 PNG，兼容不支持 GIF 的 VLM
+            # GIF 特殊处理：提取关键帧横向拼接为单张 PNG，兼容不支持 GIF 的 VLM。
+            # Pillow 解码属于 CPU 密集操作，放到线程中避免阻塞事件循环。
             if mime_type == "image/gif":
-                frames_b64 = self._extract_gif_key_frames(clean_base64)
+                frames_b64 = await asyncio.to_thread(
+                    self._extract_gif_key_frames,
+                    clean_base64,
+                )
                 if frames_b64:
                     image_value = f"data:image/png;base64,{frames_b64}"
                     gif_note = (
@@ -1327,21 +1331,42 @@ class MediaManager:
             logger.warning("Pillow 未安装，无法提取 GIF 关键帧")
             return None
 
+        max_pixels = 40_000_000
+
         try:
             raw_bytes = base64_decode_to_bytes(clean_base64)
             gif = PILImage.open(io.BytesIO(raw_bytes))
 
-            # 收集所有帧
+            # 先根据 n_frames 计算采样下标，避免把整段动画全部解码进内存。
+            total_frames = int(getattr(gif, "n_frames", 1) or 1)
+            if total_frames <= 0:
+                total_frames = 1
+
+            max_frames = max(1, int(max_frames))
+            if total_frames > max_frames:
+                step = total_frames / max_frames
+                indices = [int(i * step) for i in range(max_frames)]
+            else:
+                indices = list(range(total_frames))
+
+            # 限制总解码像素，防止超大 GIF 造成内存膨胀。
+            width, height = gif.size
+            frame_pixels = max(1, width * height)
+            allowed_frames = max(1, max_pixels // frame_pixels)
+            if len(indices) > allowed_frames:
+                indices = indices[:allowed_frames]
+                logger.warning(
+                    f"GIF 尺寸过大，关键帧采样缩减为 {len(indices)} 帧 "
+                    f"(size={width}x{height})"
+                )
+
             frames: list[PILImage.Image] = []
-            try:
-                while True:
-                    frame = gif.copy()
-                    if frame.mode not in ("RGB", "RGBA"):
-                        frame = frame.convert("RGBA")
-                    frames.append(frame)
-                    gif.seek(gif.tell() + 1)
-            except EOFError:
-                pass
+            for index in indices:
+                gif.seek(index)
+                frame = gif.copy()
+                if frame.mode not in ("RGB", "RGBA"):
+                    frame = frame.convert("RGBA")
+                frames.append(frame)
 
             if not frames:
                 return None
@@ -1352,18 +1377,25 @@ class MediaManager:
                 frames[0].save(buf, format="PNG")
                 return base64.b64encode(buf.getvalue()).decode("ascii")
 
-            # 均匀采样最多 max_frames 帧
-            if len(frames) > max_frames:
-                step = len(frames) / max_frames
-                sampled = [frames[int(i * step)] for i in range(max_frames)]
-            else:
-                sampled = frames
+            # 横向拼接前再次检查输出画布像素，必要时继续减少帧数。
+            sampled = frames
+            while len(sampled) > 1:
+                max_h = max(frame.height for frame in sampled)
+                total_w = sum(frame.width for frame in sampled)
+                if total_w * max_h <= max_pixels:
+                    break
+                sampled = sampled[: max(1, len(sampled) // 2)]
 
-            # 统一高度取最大值，宽度累加
-            max_h = max(f.height for f in sampled)
-            total_w = sum(f.width for f in sampled)
+            max_h = max(frame.height for frame in sampled)
+            total_w = sum(frame.width for frame in sampled)
+            if total_w * max_h > max_pixels:
+                logger.warning(
+                    f"GIF 关键帧拼接画布过大，跳过关键帧提取 "
+                    f"(size={total_w}x{max_h})"
+                )
+                return None
+
             canvas = PILImage.new("RGBA", (total_w, max_h), (255, 255, 255, 255))
-
             x_off = 0
             for frame in sampled:
                 canvas.paste(frame, (x_off, 0))

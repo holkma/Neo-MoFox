@@ -81,6 +81,10 @@ class StreamLoopManager:
         self._wait_states: dict[str, tuple["Wait | Stop", float, int]] = {}
         self._pending_wait_resume_events: dict[str, "WaitResumeEvent"] = {}
 
+        # Chatter 单步连续失败计数与下一次允许重试的时间（monotonic 秒）
+        self._failure_counts: dict[str, int] = {}
+        self._retry_after: dict[str, float] = {}
+
         # 并发控制
         self._processing_semaphore = asyncio.Semaphore(max_concurrent_streams)
 
@@ -174,6 +178,9 @@ class StreamLoopManager:
                 self._wait_states.pop(stream_id, None)
                 self._pending_wait_resume_events.pop(stream_id, None)
                 context.is_chatter_processing = False
+                self._stats["active_streams"] = max(
+                    0, self._stats["active_streams"] - 1
+                )
 
             # 创建新的驱动器任务
             try:
@@ -267,11 +274,83 @@ class StreamLoopManager:
         except Exception as e:
             logger.error(f"停止任务时出错: {e}")
 
+        # 正常情况下 finally 会递减 active_streams；若任务超时仍未退出，
+        # 这里补一次递减，避免统计值永久偏高。
+        if not task.done():
+            self._stats["active_streams"] = max(
+                0, self._stats["active_streams"] - 1
+            )
+
         context.stream_loop_task = None
-        self._stats["active_streams"] = max(0, self._stats["active_streams"] - 1)
         self._pending_wait_resume_events.pop(stream_id, None)
         logger.debug(f"停止流循环: {stream_id[:8]}")
         return True
+
+    def forget_stream(self, stream_id: str) -> None:
+        """清理指定流的全部运行时状态。
+
+        当流缓存被淘汰时调用，避免等待状态、失败计数等残留到下一次加载。
+
+        Args:
+            stream_id: 流 ID。
+        """
+        self._chatter_genes.pop(stream_id, None)
+        self._wait_states.pop(stream_id, None)
+        self._pending_wait_resume_events.pop(stream_id, None)
+        self._failure_counts.pop(stream_id, None)
+        self._retry_after.pop(stream_id, None)
+        self._stream_start_locks.pop(stream_id, None)
+        self._restart_inflight.discard(stream_id)
+        self._restart_next_allowed_at.pop(stream_id, None)
+
+    def should_attempt_step(self, stream_id: str) -> bool:
+        """判断当前是否允许执行下一次 Chatter 单步。
+
+        Args:
+            stream_id: 流 ID。
+
+        Returns:
+            bool: 尚未到退避时间时返回 False。
+        """
+        retry_at = self._retry_after.get(stream_id)
+        if retry_at is None:
+            return True
+        if time.monotonic() >= retry_at:
+            self._retry_after.pop(stream_id, None)
+            return True
+        return False
+
+    def record_step_success(self, stream_id: str) -> None:
+        """记录一次成功的 Chatter 单步并清除失败退避。
+
+        Args:
+            stream_id: 流 ID。
+        """
+        self._failure_counts.pop(stream_id, None)
+        self._retry_after.pop(stream_id, None)
+
+    def record_step_failure(self, stream_id: str) -> float:
+        """记录一次 Chatter 单步失败并设置指数退避。
+
+        Args:
+            stream_id: 流 ID。
+
+        Returns:
+            float: 本次退避时长（秒）。
+        """
+        from src.core.config import get_core_config
+
+        count = self._failure_counts.get(stream_id, 0) + 1
+        self._failure_counts[stream_id] = count
+
+        try:
+            base_interval = max(1.0, float(get_core_config().bot.tick_interval))
+        except RuntimeError:
+            base_interval = 5.0
+
+        delay = min(300.0, base_interval * (2 ** min(count - 1, 6)))
+        self._retry_after[stream_id] = time.monotonic() + delay
+        return delay
 
     async def restart_stream_loop(self, stream_id: str) -> bool:
         """强制重启指定流的驱动器任务。

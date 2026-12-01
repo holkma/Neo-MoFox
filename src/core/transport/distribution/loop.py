@@ -15,11 +15,17 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, TypeVar, cast
 
+from src.core.components.base.chatter import (
+    Failure,
+    Stop,
+    Success,
+    Wait,
+    WaitResumeEvent,
+)
 from src.core.config import get_core_config
-from src.kernel.concurrency import get_watchdog
 from src.core.transport.distribution.tick import ConversationTick
-from src.core.components.base.chatter import Wait, WaitResumeEvent, Success, Failure, Stop
-from src.kernel.logger import get_logger, COLOR
+from src.kernel.concurrency import get_task_manager, get_watchdog
+from src.kernel.logger import COLOR, get_logger
 
 if TYPE_CHECKING:
     from src.core.models.message import Message
@@ -51,6 +57,44 @@ def _extract_step_data(result: Wait | Success | Failure | Stop) -> dict[str, obj
     if isinstance(step_data, dict):
         return step_data
     return None
+
+
+def _is_stream_idle(
+    manager: StreamLoopManager,
+    stream_id: str,
+    context: StreamContext,
+) -> bool:
+    """判断流是否处于可安全停止的空闲状态。
+
+    - 有未读消息或正在处理时不停；
+    - 有外部恢复事件待消费时不停；
+    - 定时等待未到期时不停，到期后会由 ``_wait_state_check`` 恢复；
+    - Stop 冷却结束、且没有任何新消息时视为空闲；
+    - 其余等待状态（如无限等待用户消息）在超时后也允许停止。
+
+    Args:
+        manager: 流循环管理器。
+        stream_id: 流 ID。
+        context: 流上下文。
+
+    Returns:
+        bool: 是否可以停止该流的 Tick 任务。
+    """
+    if context.unread_messages or context.is_chatter_processing:
+        return False
+    if stream_id in manager._pending_wait_resume_events:
+        return False
+
+    wait_state = manager._wait_states.get(stream_id)
+    if wait_state is None:
+        return stream_id not in manager._chatter_genes
+
+    last_yield, yielded_at, _ = wait_state
+    if isinstance(last_yield, Wait):
+        return last_yield.time is None
+    if isinstance(last_yield, Stop):
+        return time.time() >= yielded_at + float(last_yield.time)
+    return True
 
 
 async def _publish_after_chatter_step_notification(
@@ -212,15 +256,30 @@ async def run_chat_stream(
             await asyncio.sleep(interval)
             try:
                 get_watchdog().feed_dog(stream_id=stream_id)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    f"[驱动器] stream={stream_id[:8]}, 喂狗失败: {exc}"
+                )
 
-    feeder_task = asyncio.create_task(_watchdog_feeder(), name=f"watchdog_feeder_{stream_id[:16]}")
+    feeder_task = get_task_manager().create_task(
+        _watchdog_feeder(),
+        name=f"watchdog_feeder_{stream_id[:16]}",
+        daemon=True,
+    ).task
+    assert feeder_task is not None
+
+    idle_since: float | None = None
+    idle_stopped = False
+    try:
+        idle_timeout = float(
+            getattr(get_core_config().bot, "stream_idle_timeout", 0.0)
+        )
+    except (RuntimeError, TypeError, ValueError):
+        idle_timeout = 0.0
 
     try:
-        from src.core.managers import get_chatter_manager
-        from src.core.managers import get_event_manager
         from src.core.components.types import EventType
+        from src.core.managers import get_chatter_manager, get_event_manager
         chatter_manager = get_chatter_manager()
         event_manager = get_event_manager()
 
@@ -246,6 +305,28 @@ async def run_chat_stream(
                         f"[驱动器] stream={stream_id[:8]}, 任务ID={task_id}, 已被新任务接管，退出旧任务"
                     )
                     break
+
+                # 失败退避期间跳过本 Tick，避免持续性错误导致高频重试。
+                if not manager.should_attempt_step(stream_id):
+                    continue
+
+                # 空闲回收：没有未读、没有待消费的恢复事件、也没有仍在计时的
+                # 等待状态时，连续空闲超过阈值后结束 Tick 任务，等新消息到达再启动。
+                # 该检查必须放在 _wait_state_check 之前，否则 Wait(None)/Stop 会
+                # 一直返回 False，导致空闲流永远无法回收。
+                if idle_timeout > 0 and _is_stream_idle(manager, stream_id, context):
+                    now = time.monotonic()
+                    if idle_since is None:
+                        idle_since = now
+                    elif now - idle_since >= idle_timeout:
+                        logger.info(
+                            f"[驱动器] stream={stream_id[:8]}, "
+                            f"空闲 {idle_timeout:.0f}s，停止 Tick 任务"
+                        )
+                        idle_stopped = True
+                        break
+                else:
+                    idle_since = None
 
                 # 1. 检查并处理等待状态
                 wait_state = manager._wait_state_check(stream_id, context)
@@ -372,12 +453,17 @@ async def run_chat_stream(
                     # 4. 根据执行结果处理状态
                     if isinstance(result, Success):
                         # 执行成功，等待下一 Tick 继续
-                        pass
+                        manager.record_step_success(stream_id)
                     elif isinstance(result, Failure):
-                        # 执行失败，输出警告并等待下一 Tick
-                        logger.warning(f"[驱动器] stream={stream_id[:8]}, Chatter 返回 Failure: {result.error}")
+                        # 执行失败，进入指数退避，避免持续性错误高频重试
+                        retry_delay = manager.record_step_failure(stream_id)
+                        logger.warning(
+                            f"[驱动器] stream={stream_id[:8]}, Chatter 返回 Failure: "
+                            f"{result.error}，{retry_delay:.1f}s 后重试"
+                        )
                     elif isinstance(result, Wait):
                         # 记录等待状态（直接保存上次 yield 对象）
+                        manager.record_step_success(stream_id)
                         manager._wait_states[stream_id] = (
                             result,
                             time.time(),
@@ -385,6 +471,7 @@ async def run_chat_stream(
                         )
                         logger.debug(f"[驱动器] stream={stream_id[:8]}, 进入 Wait 状态 (time={result.time})")
                     elif isinstance(result, Stop):
+                        manager.record_step_success(stream_id)
                         # 记录等待状态并销毁生成器。
                         # Stop 语义：经过冷却后，仅当出现“新的未读消息”才重启对话。
                         manager._wait_states[stream_id] = (
@@ -417,8 +504,13 @@ async def run_chat_stream(
                     # 生成器结束，销毁记录以便下次重新创建
                     logger.debug(f"[驱动器] stream={stream_id[:8]}, 会话生成器已结束 (return)")
                     manager._chatter_genes.pop(stream_id, None)
-                except Exception as e:
-                    logger.error(f"[驱动器] stream={stream_id[:8]}, 执行 Chatter 出错: {e}")
+                except Exception as exc:
+                    retry_delay = manager.record_step_failure(stream_id)
+                    logger.error(
+                        f"[驱动器] stream={stream_id[:8]}, 执行 Chatter 出错，"
+                        f"{retry_delay:.1f}s 后重试: {exc}",
+                        exc_info=True,
+                    )
                     manager._chatter_genes.pop(stream_id, None)
                     manager._stats["total_failures"] += 1
                 finally:
@@ -426,8 +518,11 @@ async def run_chat_stream(
 
             except asyncio.CancelledError:
                 raise
-            except Exception as e:
-                logger.error(f"[驱动器] stream={stream_id[:8]}, 处理 Tick 时出错: {e}")
+            except Exception as exc:
+                logger.error(
+                    f"[驱动器] stream={stream_id[:8]}, 处理 Tick 时出错: {exc}",
+                    exc_info=True,
+                )
                 manager._stats["total_failures"] += 1
 
     except asyncio.CancelledError:
@@ -454,8 +549,22 @@ async def run_chat_stream(
             ):
                 try:
                     get_watchdog().unregister_stream(stream_id=stream_id)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(
+                        f"[驱动器] stream={stream_id[:8]}, 注销看门狗失败: {exc}"
+                    )
                 context.stream_loop_task = None
-        except Exception:
-            pass
+                manager._stats["active_streams"] = max(
+                    0, manager._stats["active_streams"] - 1
+                )
+                # 仅空闲回收时清空等待态，避免下次启动误恢复；
+                # 其他原因退出时保留等待态，兼容外部重启逻辑。
+                if idle_stopped:
+                    manager._wait_states.pop(stream_id, None)
+                    manager._pending_wait_resume_events.pop(stream_id, None)
+                manager._failure_counts.pop(stream_id, None)
+                manager._retry_after.pop(stream_id, None)
+        except Exception as exc:
+            logger.debug(
+                f"[驱动器] stream={stream_id[:8]}, 最终清理失败: {exc}"
+            )
